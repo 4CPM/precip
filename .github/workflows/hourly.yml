@@ -33,6 +33,12 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Take the archive as it stands now, not as it stood when GitHub created
+          # this run. A run created while the other job is still going would
+          # otherwise start from an archive one save out of date, and its own save
+          # would clash (Dec 8 2026: a night of hourly work was lost that way).
+          ref: main
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -41,16 +47,37 @@ jobs:
         env:
           DAYS: ${{ github.event.inputs.days || '' }}
       - name: Save to the repo
+        env:
+          DAYS: ${{ github.event.inputs.days || '' }}
         run: |
           git config user.name "4CPM history"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          MSG="Hourly rain through $(TZ=America/Denver date -d yesterday +%F)"
           git add history
-          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
-          git commit -m "Hourly rain through $(TZ=America/Denver date -d yesterday +%F)"
-          # GitHub itself fails now and then (500 on push, Nov 4 2026): try for up to 12 minutes
-          n=0
-          until git pull --rebase && git push; do
-            git rebase --abort 2>/dev/null || true
-            n=$((n+1)); if [ $n -ge 6 ]; then echo "Could not push after $n tries"; exit 1; fi
-            echo "Push failed (try $n); waiting 2 minutes"; sleep 120
+          if git diff --cached --quiet; then echo "Nothing to save."; exit 0; fi
+          git commit -q -m "$MSG"
+          # A save fails in one of two ways, and they need opposite answers.
+          # GitHub itself falls over now and then (500 on push, Nov 4 2026) and
+          # simply trying again fixes it. Or another run saved first and touched
+          # the same days (Dec 8 2026), which trying again can never fix: the
+          # archive has moved on, so take the newer archive and redo our own work
+          # on top of it. The script skips what is already saved, so that is quick
+          # when the other run has done the work for us.
+          for try in 1 2 3 4 5 6; do
+            if git pull --rebase -q && git push -q; then echo "Saved."; exit 0; fi
+            if git rebase --abort 2>/dev/null; then
+              if [ "$try" -ge 3 ]; then echo "Gave up after $try tries."; exit 1; fi
+              echo "Another run changed the same days (try $try); taking its archive and redoing our work"
+              git fetch -q origin main
+              git reset -q --hard origin/main
+              node .github/scripts/hourly.mjs
+              git add history
+              if git diff --cached --quiet; then echo "The other run already saved everything we had."; exit 0; fi
+              git commit -q -m "$MSG"
+            else
+              if [ "$try" -ge 6 ]; then echo "Gave up after $try tries."; exit 1; fi
+              echo "GitHub would not take the push (try $try); waiting 2 minutes"
+              sleep 120
+            fi
           done
+          echo "Gave up."; exit 1

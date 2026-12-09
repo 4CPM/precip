@@ -72,6 +72,28 @@ function denverMidnight(ds) {
   return Date.parse(ds + 'T07:00:00Z');
 }
 
+function tally() {
+  const m = new Map();
+  return {
+    add(e) {
+      let k;
+      if (e && e.name === 'AbortError') k = 'timed out after 30s';
+      else if (e && e.message) {
+        k = String(e.message).slice(0, 60);
+        // 'fetch failed' on its own says nothing; the cause carries the real reason
+        const c = e.cause;
+        if (c) k += ' (' + String(c.code || c.message || c).slice(0, 40) + ')';
+      } else k = 'unknown';
+      m.set(k, (m.get(k) || 0) + 1);
+    },
+    get total() { let n = 0; for (const v of m.values()) n += v; return n; },
+    report() {
+      return [...m.entries()].sort((a, b) => b[1] - a[1])
+        .map(([k, v]) => `${v}\u00d7 ${k}`).join(', ');
+    }
+  };
+}
+
 // ── staying under Ambient's rate limit ──
 // Same as the daily archive: Ambient caps how fast one server may ask and answers
 // anything over the cap with HTTP 429. A 429 parks every worker for the cooldown
@@ -213,6 +235,7 @@ async function main() {
   const start = denverMidnight(days[0]) - 6 * 3600e3, end = Math.min(Date.now(), denverMidnight(addDays(yesterday, 1)) + 6 * 3600e3);
   const byDay = new Map(days.map(d => [d, new Map()]));
   let done = 0, errs = 0, lastLog = Date.now();
+  const stWhy = tally();
   const t0 = Date.now();
   await pool(stations, PAR, async st => {
     try {
@@ -225,13 +248,17 @@ async function main() {
         const p = partsIn(rs[0][0], st.dayTz), complete = p.day < d || (p.day === d && p.hour === 0 && p.minute <= 10);
         byDay.get(d).set(st.n, { row: [st.n, ...h, Math.round(e.peak * 100)], complete });
       }
-    } catch (e) { errs++; }
+    } catch (e) { errs++; stWhy.add(e); }
     done++;
     if (Date.now() - lastLog > 30000) { lastLog = Date.now(); log(`  ${done} of ${stations.length} stations (${errs} failed)`); }
   });
   log(`Fetched ${done} stations in ${Math.round((Date.now() - t0) / 1000)} s; ${errs} failed`);
+  if (errs) log(`  station failures: ${stWhy.report()}`);
   if (gateCount) log(`  asked to slow down ${gateCount} times; waited ${Math.round(gateMs / 1000)} s; managed ${(done / Math.max(1, (Date.now() - t0) / 1000)).toFixed(1)} stations a second`);
-  if (errs > stations.length / 2) { console.error('More than half the stations failed; not writing files.'); process.exit(1); }
+  if (errs > stations.length / 2) {
+    console.error(`More than half the stations failed; not writing files. What came back: ${stWhy.report() || 'nothing recorded'}`);
+    process.exit(1);
+  }
 
   const dir = path.join(OUT, 'hourly');
   await fs.mkdir(dir, { recursive: true });

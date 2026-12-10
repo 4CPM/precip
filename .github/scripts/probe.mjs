@@ -1,52 +1,54 @@
 // One-off check of the public Ambient feed. Prints what comes back; writes nothing.
-// Dec 10 2026: how far back do 5-minute readings go? A request spans at most 8 days
-// (any resolution, unless stats=summary), so reaching further means moving the
-// window, not widening it. The hourly job assumes 8 days is all there is.
+// Dec 10 2026: 5-minute readings run out between 48 and 60 days back (Bob/Teri).
+// Pin the day, and check whether every live station shares the same wall.
 const BASE = 'https://lightning.ambientweather.net';
 const box = new URLSearchParams({ '$publicBox[0][0]': -109.1, '$publicBox[0][1]': 37.0, '$publicBox[1][0]': -107.7, '$publicBox[1][1]': 37.6, '$limit': 40 });
 const all = ((await (await fetch(`${BASE}/devices?${box}`)).json()).data || []).filter(x => x.macAddress && x.info?.slug);
-console.log(`${all.length} stations in the box`);
 
 const now = Date.now(), day = 86400e3;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const d10 = ms => new Date(ms).toISOString().slice(0, 10);
 
-async function count(st, startMs, endMs, res, extra) {
-  const p = new URLSearchParams({ macAddress: st.macAddress, dataKey: st.info.slug, start: Math.round(startMs), end: Math.round(endMs), limit: 5000, res, ...(extra || {}) });
+async function readings(st, startMs, endMs) {
+  const p = new URLSearchParams({ macAddress: st.macAddress, dataKey: st.info.slug, start: Math.round(startMs), end: Math.round(endMs), limit: 5000, res: 5 });
   for (let k = 1; k <= 3; k++) {
     const r = await fetch(`${BASE}/device-data?${p}`);
     if (r.status === 429 || r.status === 503) { await sleep(5000 * k); continue; }
     let a = []; try { const j = await r.json(); a = Array.isArray(j) ? j : j.data || []; } catch {}
-    return { status: r.status, n: a.length };
+    return a.length;
   }
-  return { status: 'throttled', n: 0 };
+  return -1;
 }
+// one calendar day, k days back
+const dayBack = (st, k) => readings(st, now - (k + 1) * day, now - k * day);
 
-// how old is each station? the summary reach says which ones are worth asking
-console.log('\n== how far back each station has daily summaries ==');
-const picks = [];
-for (const st of all.slice(0, 12)) {
-  const p = new URLSearchParams({ macAddress: st.macAddress, dataKey: st.info.slug, start: now - 6 * 365 * day, end: now, limit: 5000, res: 1440, stats: 'summary' });
-  const r = await fetch(`${BASE}/device-data?${p}`);
-  let a = []; try { const j = await r.json(); a = Array.isArray(j) ? j : j.data || []; } catch {}
-  const ts = a.map(x => x.dateutc).filter(Boolean).sort((x, y) => x - y);
-  const back = ts.length ? Math.round((now - ts[0]) / day) : 0;
-  console.log(`  ${(st.info?.name || '?').slice(0, 26).padEnd(27)} ${String(a.length).padStart(4)} days, oldest ${ts.length ? d10(ts[0]) : '-'} (${back} days back)`);
-  if (back > 400) picks.push({ st, back });
-  await sleep(400);
+// live = reporting in the last 2 days
+console.log('finding live stations...');
+const live = [];
+for (const st of all) {
+  if (live.length >= 4) break;
+  if (await dayBack(st, 1) > 100) live.push(st);
+  await sleep(300);
 }
+console.log(`${live.length} live stations: ${live.map(s => s.info.name).join(', ')}`);
 
-// ── walk 5-minute readings back, 8 days at a time, on the oldest stations ──
-const chosen = picks.sort((a, b) => b.back - a.back).slice(0, 3);
-for (const { st, back } of chosen) {
-  console.log(`\n== 5-minute readings walking back: ${st.info.name} (summaries reach ${back} days) ==`);
-  let lastGood = 0;
-  for (const k of [0, 8, 16, 24, 32, 40, 60, 90, 120, 180, 270, 365]) {
-    const end = now - k * day, start = end - 8 * day;
-    const { status, n } = await count(st, start, end, 5);
-    console.log(`  ${String(k).padStart(3)}-${String(k + 8).padStart(3)} days back (${d10(start)}): HTTP ${status}, ${String(n).padStart(4)} readings`);
-    if (n > 0) lastGood = k + 8; else break;
-    await sleep(400);
+for (const st of live) {
+  console.log(`\n== ${st.info.name} ==`);
+  // bracket by halving: lo has readings, hi does not
+  let lo = 1, hi = 400;
+  if (await dayBack(st, hi) > 0) { console.log('  still has readings 400 days back'); continue; }
+  await sleep(300);
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    const n = await dayBack(st, mid);
+    if (n > 0) lo = mid; else hi = mid;
+    await sleep(350);
   }
-  console.log(`  -> 5-minute readings reach back at least ${lastGood} days`);
+  console.log(`  oldest day with 5-minute readings: ${lo} days back (${d10(now - lo * day)})`);
+  console.log(`  first empty day:                   ${hi} days back (${d10(now - hi * day)})`);
+  // confirm the edge is real and not one odd day
+  const a = await dayBack(st, lo); await sleep(300);
+  const b = await dayBack(st, hi); await sleep(300);
+  const c = await dayBack(st, hi + 1); await sleep(300);
+  console.log(`  check: ${lo}d=${a} readings, ${hi}d=${b}, ${hi + 1}d=${c}`);
 }

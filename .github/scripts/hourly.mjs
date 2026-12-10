@@ -163,17 +163,31 @@ async function readJSON(f, fallback) { try { return JSON.parse(await fs.readFile
 // can hold, so a short answer means the feed had no more rather than that it cut
 // us off -- which it does silently, by returning exactly `limit` records.
 const WINDOW = 6 * 86400e3;
-let truncated = 0;                                     // answers that came back exactly full
-const asked = span => Math.ceil(span / 300e3) + 100;   // 5-minute readings, plus room
+let truncated = 0;                                     // answers still full after asking again
+// How many readings a window could hold. res=5 ought to mean one every 5 minutes,
+// but on December 10 2026, 83 stations of 21,094 returned exactly the number asked
+// for when that was the assumption, so some report finer than the resolution asked
+// for. Rather than guess their true rate, allow for one a minute and ask again with
+// far more room if an answer still comes back full.
+const asked = span => Math.ceil(span / 60e3) + 100;
 async function readings(st, start, end) {
   const out = [];
   let cut = 0;
   for (let s = start; s < end; s += WINDOW) {
-    const e = Math.min(end, s + WINDOW), limit = asked(e - s);
-    const q = new URLSearchParams({ macAddress: st.mac, dataKey: st.key, start: Math.round(s), end: Math.round(e), limit, res: 5 });
-    const j = await getJSON(`${BASE}/device-data?${q}`);
-    const arr = Array.isArray(j) ? j : (j.data || []);
-    if (arr.length >= limit) cut++;
+    const e = Math.min(end, s + WINDOW);
+    let limit = asked(e - s), arr = [];
+    // An answer that is exactly full is the feed's only sign that it cut us off, so
+    // ask again with room to spare. The second ask uses the largest value measured
+    // as served (10,000 was, on December 10 2026) -- about one reading every 52
+    // seconds across a 6-day window, which no station reports at.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const q = new URLSearchParams({ macAddress: st.mac, dataKey: st.key, start: Math.round(s), end: Math.round(e), limit, res: 5 });
+      const j = await getJSON(`${BASE}/device-data?${q}`);
+      arr = Array.isArray(j) ? j : (j.data || []);
+      if (arr.length < limit) break;
+      if (attempt === 1) { cut++; break; }
+      limit = Math.max(limit, 9973);
+    }
     for (const x of arr) if (x.dateutc != null && x.dailyrainin != null) out.push([x.dateutc, +x.dailyrainin]);
   }
   if (cut) truncated += cut;
@@ -272,7 +286,7 @@ async function main() {
   if (errs) log(`  station failures: ${stWhy.report()}`);
   // A window that comes back exactly full was probably cut short, and the feed
   // gives no sign of it. Readings would go quietly missing, so say so loudly.
-  if (truncated) console.error(`WARNING: ${truncated} windows came back exactly full -- readings may be missing. Ambient may have capped how many it will return; check before trusting this day.`);
+  if (truncated) console.error(`WARNING: ${truncated} windows were still exactly full after asking again for up to 9,973 readings -- readings are probably missing. Ambient may have capped how many it will return; check before trusting this day.`);
   if (gateCount) log(`  asked to slow down ${gateCount} times; waited ${Math.round(gateMs / 1000)} s; managed ${(done / Math.max(1, (Date.now() - t0) / 1000)).toFixed(1)} stations a second`);
   if (errs > stations.length / 2) {
     console.error(`More than half the stations failed; not writing files. What came back: ${stWhy.report() || 'nothing recorded'}`);

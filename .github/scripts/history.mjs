@@ -187,12 +187,21 @@ async function listStations() {
 // each field given as { h: high, l: low, ... }. The day's rain is the high of the
 // daily rain counter. A record's dateutc is the start of its day; 3 hours are
 // added before reading the local date so time-zone edges can't shift it.
+let truncated = 0;                                     // answers that came back exactly full
 async function stationDays(st, first, last) {
   const dayMax = new Map();
   const start = denverMidnight(first) - 86400e3, end = Math.min(Date.now(), denverMidnight(addDays(last, 1)) + 3 * 3600e3);
-  const q = new URLSearchParams({ macAddress: st.mac, dataKey: st.key, start: Math.round(start), end: Math.round(end), limit: 2000, res: 1440, stats: 'summary' });
+  // `limit` follows the period asked for rather than being written in: one record
+  // per day, plus room. A round 2,000 is what Ambient began refusing on December 9
+  // 2026 (HTTP 403 from a datacenter, the same request served from a browser), and
+  // this job was sending it to fetch three records. A number that tracks the period
+  // is always above what the period can hold, so a full answer means we were cut
+  // off -- the feed truncates to exactly `limit` and says nothing.
+  const limit = Math.ceil((end - start) / 86400e3) + 50;
+  const q = new URLSearchParams({ macAddress: st.mac, dataKey: st.key, start: Math.round(start), end: Math.round(end), limit, res: 1440, stats: 'summary' });
   const j = await getJSON(`${BASE}/device-data?${q}`);
   const arr = Array.isArray(j) ? j : (j.data || []);
+  if (arr.length >= limit) truncated++;
   for (const x of arr) {
     const r = x.dailyrainin, v = r && typeof r === 'object' ? r.h : r;
     if (v == null || x.dateutc == null) continue;
@@ -251,6 +260,9 @@ async function main() {
   });
   log(`Fetched ${done} stations in ${Math.round((Date.now() - t0) / 1000)} s; ${errs} failed`);
   if (errs) log(`  station failures: ${stWhy.report()}`);
+  // A period that comes back exactly full was probably cut short, and the feed
+  // gives no sign of it. Days would go quietly missing, so say so loudly.
+  if (truncated) console.error(`WARNING: ${truncated} stations came back exactly full -- days may be missing. Ambient may have capped how many it will return; check before trusting these totals.`);
   if (gateCount) log(`  asked to slow down ${gateCount} times; waited ${Math.round(gateMs / 1000)} s; managed ${(done / Math.max(1, (Date.now() - t0) / 1000)).toFixed(1)} stations a second`);
   if (errs > active.length / 2) {
     console.error(`More than half the stations failed; not writing files. What came back: ${stWhy.report()}`);

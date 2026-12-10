@@ -153,14 +153,30 @@ async function pool(items, n, fn) {
 }
 async function readJSON(f, fallback) { try { return JSON.parse(await fs.readFile(f, 'utf8')); } catch { return fallback; } }
 
-// 5-minute readings for one station over [start, end], in windows the feed allows (2,000 readings each)
+// 5-minute readings for one station over [start, end].
+// A request covers at most 8 days whatever is asked for, so this walks the period
+// in 6-day windows. `limit` is worked out from the window rather than written in:
+// a window of 6 days holds 1,728 readings at one every 5 minutes, and asking for
+// a round 2,000 is what Ambient began refusing on December 9 2026 (HTTP 403 from
+// a datacenter, though the same request is served from a browser). A number that
+// follows the window is never the same twice and is always above what the window
+// can hold, so a short answer means the feed had no more rather than that it cut
+// us off -- which it does silently, by returning exactly `limit` records.
+const WINDOW = 6 * 86400e3;
+let truncated = 0;                                     // answers that came back exactly full
+const asked = span => Math.ceil(span / 300e3) + 100;   // 5-minute readings, plus room
 async function readings(st, start, end) {
   const out = [];
-  for (let s = start; s < end; s += 6 * 86400e3) {
-    const q = new URLSearchParams({ macAddress: st.mac, dataKey: st.key, start: Math.round(s), end: Math.round(Math.min(end, s + 6 * 86400e3)), limit: 2000, res: 5 });
+  let cut = 0;
+  for (let s = start; s < end; s += WINDOW) {
+    const e = Math.min(end, s + WINDOW), limit = asked(e - s);
+    const q = new URLSearchParams({ macAddress: st.mac, dataKey: st.key, start: Math.round(s), end: Math.round(e), limit, res: 5 });
     const j = await getJSON(`${BASE}/device-data?${q}`);
-    for (const x of (Array.isArray(j) ? j : (j.data || []))) if (x.dateutc != null && x.dailyrainin != null) out.push([x.dateutc, +x.dailyrainin]);
+    const arr = Array.isArray(j) ? j : (j.data || []);
+    if (arr.length >= limit) cut++;
+    for (const x of arr) if (x.dateutc != null && x.dailyrainin != null) out.push([x.dateutc, +x.dailyrainin]);
   }
+  if (cut) truncated += cut;
   out.sort((a, b) => a[0] - b[0]);
   return out.filter((x, i) => i === 0 || x[0] !== out[i - 1][0]);
 }
@@ -254,6 +270,9 @@ async function main() {
   });
   log(`Fetched ${done} stations in ${Math.round((Date.now() - t0) / 1000)} s; ${errs} failed`);
   if (errs) log(`  station failures: ${stWhy.report()}`);
+  // A window that comes back exactly full was probably cut short, and the feed
+  // gives no sign of it. Readings would go quietly missing, so say so loudly.
+  if (truncated) console.error(`WARNING: ${truncated} windows came back exactly full -- readings may be missing. Ambient may have capped how many it will return; check before trusting this day.`);
   if (gateCount) log(`  asked to slow down ${gateCount} times; waited ${Math.round(gateMs / 1000)} s; managed ${(done / Math.max(1, (Date.now() - t0) / 1000)).toFixed(1)} stations a second`);
   if (errs > stations.length / 2) {
     console.error(`More than half the stations failed; not writing files. What came back: ${stWhy.report() || 'nothing recorded'}`);

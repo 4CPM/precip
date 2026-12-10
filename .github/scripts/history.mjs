@@ -202,8 +202,23 @@ async function stationDays(st, first, last) {
   const j = await getJSON(`${BASE}/device-data?${q}`);
   const arr = Array.isArray(j) ? j : (j.data || []);
   if (arr.length >= limit) truncated++;
+  // The day's rain is how far the station's daily counter ROSE, not where it sat.
+  // dailyrainin is a running total that resets at the station's local midnight, so
+  // for a working gauge the low is 0 and the high is the day's rain -- the same
+  // number either way. A gauge whose counter freezes sits at one value all day, and
+  // reading the high alone records that much rain every day for as long as it stays
+  // stuck: on December 10 2026, 131 stations were doing this, one of them adding
+  // 4.62 in a day from a counter that had not moved since before December 7, and the
+  // hourly archive (which has always measured the rise) correctly showed zero for
+  // all of them. high - low is zero for a frozen counter and unchanged for a healthy
+  // one. It does not help a gauge whose counter genuinely jumps -- that is what the
+  // map's flagging is for -- nor a counter that resets mid-day, where rain after the
+  // reset is still missed; the hourly archive handles that case and this does not.
   for (const x of arr) {
-    const r = x.dailyrainin, v = r && typeof r === 'object' ? r.h : r;
+    const r = x.dailyrainin;
+    const v = r && typeof r === 'object'
+      ? (r.h == null ? null : +r.h - (+r.l || 0))
+      : r;
     if (v == null || x.dateutc == null) continue;
     const ds = localDay(x.dateutc + 3 * 3600e3, st.tz);
     if (ds < first || ds > last) continue;

@@ -605,7 +605,7 @@ body.docked #ask-box.tall #ask-log{min-height:56px}
 // gauges, NOAA USCRN via the Iowa Environmental Mesonet) load live each time
 // the page opens and on Refresh.
 // Version shown on the map. Bump it with every published change.
-const APP_VERSION = '2.34';
+const APP_VERSION = '2.35';
 const CENTER = { name: 'Four Corners', lat: 36.99898, lon: -109.04517 };
 const DATA_CENTER = { lat: CENTER.lat, lon: CENTER.lon };   // Four Corners Monument, 36°59′56″N 109°02′43″W
 const MAX_RADIUS = 500;    // miles; nothing beyond this is loaded or shown
@@ -1582,25 +1582,97 @@ function aiState() {
 }
 
 // the figures for the gauges on screen. The page measures; the assistant only reads these back.
+// v2.35: the old version sent eleven numbers and the eight wettest gauges, so anything else asked
+// of it was answered from nothing. This sends the shape of the readings, the split by network and
+// by place, the period day by day, and a plain statement of what is not in here.
+const archFirstDay = () => { try { const a = Object.values((archIndex || {}).months || {}).flat().sort(); return a[0] || null; } catch (e) { return null; } };
 function aiFigures() {
   const vis = stations.filter(s => visible(s));
-  const vals = vis.map(s => s.p).filter(v => v != null).sort((a, b) => a - b);
+  const read = vis.filter(s => s.p != null);
+  const vals = read.map(s => s.p).sort((a, b) => a - b);
+  const n = vals.length;
   const U = METRICS[metric].unit;
-  const top = vis.filter(s => s.p != null).sort((a, b) => b.p - a.p).slice(0, 8)
-    .map(s => ({ name: s.name, area: s.area || '', net: s.src === 'A' ? 'personal' : s.src === 'S' ? 'SNOTEL' : (s.net || 'official'), value: +s.p.toFixed(2) }));
+  const r2 = v => v == null || !Number.isFinite(v) ? null : +v.toFixed(2);
+  const at = q => n ? r2(vals[Math.max(0, Math.min(n - 1, Math.round((n - 1) * q)))]) : null;
+  const netOf = s => s.src === 'A' ? 'personal' : s.src === 'S' ? 'SNOTEL' : (s.net || 'official');
+  const byValue = read.slice().sort((a, b) => b.p - a.p);
+  const gauge = s => ({ name: s.name, area: s.area || '', net: netOf(s), value: r2(s.p),
+                        at: [+s.lat.toFixed(3), +s.lon.toFixed(3)], miFromCenter: Math.round(s.dist) });
+
+  // how many gauges reached each depth
+  const atOrAbove = {};
+  for (const t of [0.01, 0.10, 0.25, 0.50, 1.00, 1.50, 2.00, 3.00, 5.00]) {
+    const c = vals.filter(v => v >= t - 1e-9).length;
+    if (c || t <= 0.25) atOrAbove[t.toFixed(2)] = c;
+  }
+
+  // the same figures for each kind of gauge, so the networks can be compared
+  const bySource = {};
+  for (const k of ['personal', 'official', 'SNOTEL']) {
+    const v = read.filter(s => netOf(s) === k || (k === 'official' && s.src === 'O')).map(s => s.p).sort((a, b) => a - b);
+    if (!v.length) continue;
+    bySource[k] = { gauges: v.length, median: r2(median(v)), highest: r2(v[v.length - 1]), wet: v.filter(x => x > 0).length };
+  }
+
+  // grouped by the place each gauge gives as its own location
+  const areas = new Map();
+  for (const s of read) { const k = (s.area || '').trim(); if (!k) continue; let e = areas.get(k); if (!e) areas.set(k, e = []); e.push(s.p); }
+  const byArea = [...areas.entries()].filter(([, v]) => v.length >= 3)
+    .map(([k, v]) => { const a = v.slice().sort((x, y) => x - y); return { area: k, gauges: a.length, median: r2(median(a)), highest: r2(a[a.length - 1]) }; })
+    .sort((a, b) => b.highest - a.highest).slice(0, 12);
+
+  // the period broken out, from the series the gauges already carry: no further reading needed
+  let byDay = null, byDayNote = null;
+  if (hist) {
+    const buck = new Map();
+    for (const s of read) {
+      const d = s.hist && s.hist.days; if (!d) continue;
+      for (const [k, v] of d) { if (!(v > 0)) continue; let e = buck.get(k); if (!e) buck.set(k, e = []); e.push(v); }
+    }
+    if (buck.size) {
+      let rows = [...buck.entries()].map(([k, v]) => ({ key: k, when: hist.mode === 'h' ? fmtHourMs(k) : fmtDay(k),
+        gaugesWithRain: v.length, highest: r2(v.reduce((a, x) => x > a ? x : a, 0)), median: r2(median(v)) }));
+      if (rows.length > 35) {
+        byDayNote = `${rows.length} ${hist.mode === 'h' ? 'hours' : 'days'} had rain somewhere; the 20 where the most gauges caught it are listed.`;
+        rows = rows.sort((a, b) => b.gaugesWithRain - a.gaugesWithRain || b.highest - a.highest).slice(0, 20);
+      }
+      rows.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+      byDay = rows.map(({ key, ...o }) => o);
+    }
+  }
+
   const inRadius = stations.filter(s => s.dist <= radius);
   return {
     unit: U,
     period: hist ? hist.label : METRICS[metric].label,
     gaugesShown: vis.length,
+    reporting: n,
+    noReading: vis.length - n,
     excludedAsErrors: suspectFilter === 'exclude' ? inRadius.filter(s => s.suspect).length : 0,
-    median: vals.length ? +median(vals).toFixed(2) : null,
-    mean: vals.length ? +(vals.reduce((a, v) => a + v, 0) / vals.length).toFixed(2) : null,
-    highest: vals.length ? +vals[vals.length - 1].toFixed(2) : null,
-    lowest: vals.length ? +vals[0].toFixed(2) : null,
+    median: n ? r2(median(vals)) : null,
+    mean: n ? r2(vals.reduce((a, v) => a + v, 0) / n) : null,
+    highest: n ? r2(vals[n - 1]) : null,
+    lowest: n ? r2(vals[0]) : null,
+    p10: at(0.10), p25: at(0.25), p75: at(0.75), p90: at(0.90),
     zeroCount: vals.filter(v => v === 0).length,
-    topGauges: top,
+    wetCount: vals.filter(v => v > 0).length,
+    atOrAbove,
+    bySource,
+    byArea,
+    byDay, byDayNote,
+    topGauges: byValue.slice(0, 25).map(gauge),
+    driest: n > 25 ? byValue.slice(-5).reverse().map(gauge) : [],
     isolatedTo: bndIso && bndSel.length ? bndSel.map(b => b.name) : null,
+    limits: {
+      figuresCover: 'only the gauges on screen now, for the period set now — nothing else is measured',
+      gaugesNamed: `the ${Math.min(25, n)} wettest and the ${n > 25 ? 5 : 0} driest; every other gauge is in the counts and the spread only`,
+      dailyArchiveFrom: archFirstDay(),
+      hourlyArchiveFrom: HR_FIRST_DAY,
+      longestPeriod: (HIST_MAX_DAYS - 1) + ' days',
+      noForecast: 'nothing here is a forecast; every figure is rain already recorded',
+      noPlaceLookup: 'places are found by watershed, county or state name only, never a town, address or landmark',
+      otherPeriods: 'only one period is measured at a time; to compare another, set it and ask again',
+    },
   };
 }
 

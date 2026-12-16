@@ -605,7 +605,7 @@ body.docked #ask-box.tall #ask-log{min-height:56px}
 // gauges, NOAA USCRN via the Iowa Environmental Mesonet) load live each time
 // the page opens and on Refresh.
 // Version shown on the map. Bump it with every published change.
-const APP_VERSION = '2.35';
+const APP_VERSION = '2.36';
 const CENTER = { name: 'Four Corners', lat: 36.99898, lon: -109.04517 };
 const DATA_CENTER = { lat: CENTER.lat, lon: CENTER.lon };   // Four Corners Monument, 36°59′56″N 109°02′43″W
 const MAX_RADIUS = 500;    // miles; nothing beyond this is loaded or shown
@@ -1621,24 +1621,39 @@ function aiFigures() {
     .map(([k, v]) => { const a = v.slice().sort((x, y) => x - y); return { area: k, gauges: a.length, median: r2(median(a)), highest: r2(a[a.length - 1]) }; })
     .sort((a, b) => b.highest - a.highest).slice(0, 12);
 
-  // the period broken out, from the series the gauges already carry: no further reading needed
-  let byDay = null, byDayNote = null;
+  // The period broken out, from the series the gauges already carry: no further reading needed.
+  // byDay is always whole days in Denver time, even when the series is hour by hour, because
+  // "which day was wettest" is a question about days, and v2.35 could only answer it in hours.
+  // byHour keeps the hour detail when the period has any.
+  let byDay = null, byHour = null, byDayNote = null, byHourNote = null;
   if (hist) {
-    const buck = new Map();
+    const hourly = hist.mode === 'h';
+    const perDay = new Map();       // day -> each gauge's total for that day
+    const perHour = new Map();      // hour -> every reading in that hour
     for (const s of read) {
       const d = s.hist && s.hist.days; if (!d) continue;
-      for (const [k, v] of d) { if (!(v > 0)) continue; let e = buck.get(k); if (!e) buck.set(k, e = []); e.push(v); }
-    }
-    if (buck.size) {
-      let rows = [...buck.entries()].map(([k, v]) => ({ key: k, when: hist.mode === 'h' ? fmtHourMs(k) : fmtDay(k),
-        gaugesWithRain: v.length, highest: r2(v.reduce((a, x) => x > a ? x : a, 0)), median: r2(median(v)) }));
-      if (rows.length > 35) {
-        byDayNote = `${rows.length} ${hist.mode === 'h' ? 'hours' : 'days'} had rain somewhere; the 20 where the most gauges caught it are listed.`;
-        rows = rows.sort((a, b) => b.gaugesWithRain - a.gaugesWithRain || b.highest - a.highest).slice(0, 20);
+      const own = new Map();
+      for (const [k, v] of d) {
+        if (!(v > 0)) continue;
+        const day = hourly ? dayStr(dParts(k)) : k;
+        own.set(day, (own.get(day) || 0) + v);
+        if (hourly) { let e = perHour.get(k); if (!e) perHour.set(k, e = []); e.push(v); }
       }
-      rows.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-      byDay = rows.map(({ key, ...o }) => o);
+      for (const [day, tot] of own) { let e = perDay.get(day); if (!e) perDay.set(day, e = []); e.push(tot); }
     }
+    const rows = (m, label) => [...m.entries()].map(([k, v]) => ({ key: k, when: label(k),
+      gaugesWithRain: v.length, highest: r2(v.reduce((a, x) => x > a ? x : a, 0)), median: r2(median(v)) }));
+    const trim = (list, what) => {
+      let note = null;
+      if (list.length > 35) {
+        note = `${list.length} ${what} had rain somewhere; the 20 where the most gauges caught it are listed.`;
+        list = list.sort((a, b) => b.gaugesWithRain - a.gaugesWithRain || b.highest - a.highest).slice(0, 20);
+      }
+      list.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+      return [list.map(({ key, ...o }) => o), note];
+    };
+    if (perDay.size) [byDay, byDayNote] = trim(rows(perDay, fmtDay), 'days');
+    if (perHour.size) [byHour, byHourNote] = trim(rows(perHour, fmtHourMs), 'hours');
   }
 
   const inRadius = stations.filter(s => s.dist <= radius);
@@ -1659,7 +1674,9 @@ function aiFigures() {
     atOrAbove,
     bySource,
     byArea,
+    grain: hist ? (hist.mode === 'h' ? 'hour' : 'day') : null,
     byDay, byDayNote,
+    byHour, byHourNote,
     topGauges: byValue.slice(0, 25).map(gauge),
     driest: n > 25 ? byValue.slice(-5).reverse().map(gauge) : [],
     isolatedTo: bndIso && bndSel.length ? bndSel.map(b => b.name) : null,

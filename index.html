@@ -605,7 +605,7 @@ body.docked #ask-box.tall #ask-log{min-height:56px}
 // gauges, NOAA USCRN via the Iowa Environmental Mesonet) load live each time
 // the page opens and on Refresh.
 // Version shown on the map. Bump it with every published change.
-const APP_VERSION = '2.36';
+const APP_VERSION = '2.37';
 const CENTER = { name: 'Four Corners', lat: 36.99898, lon: -109.04517 };
 const DATA_CENTER = { lat: CENTER.lat, lon: CENTER.lon };   // Four Corners Monument, 36°59′56″N 109°02′43″W
 const MAX_RADIUS = 500;    // miles; nothing beyond this is loaded or shown
@@ -1680,6 +1680,7 @@ function aiFigures() {
     topGauges: byValue.slice(0, 25).map(gauge),
     driest: n > 25 ? byValue.slice(-5).reverse().map(gauge) : [],
     isolatedTo: bndIso && bndSel.length ? bndSel.map(b => b.name) : null,
+    networksIn: !hist ? null : { personal: true, official: !!hist.official, SNOTEL: !!hist.snotel },
     limits: {
       figuresCover: 'only the gauges on screen now, for the period set now — nothing else is measured',
       gaugesNamed: `the ${Math.min(25, n)} wettest and the ${n > 25 ? 5 : 0} driest; every other gauge is in the counts and the spread only`,
@@ -1689,6 +1690,7 @@ function aiFigures() {
       noForecast: 'nothing here is a forecast; every figure is rain already recorded',
       noPlaceLookup: 'places are found by watershed, county or state name only, never a town, address or landmark',
       otherPeriods: 'only one period is measured at a time; to compare another, set it and ask again',
+      networks: 'networksIn says which networks are in these figures; a network marked false has not loaded, so do not compare it',
     },
   };
 }
@@ -1818,12 +1820,18 @@ async function aiApply(set) {
 }
 
 // wait for a change to finish loading before reading the figures back
-function aiSettled(ms = 20000) {
+function aiSettled(ms = 25000) {
   const t0 = Date.now();
   return new Promise(resolve => {
     const tick = () => {
       const msg = (document.getElementById('refresh-msg') || {}).textContent || '';
-      const busy = /Loading…/.test(msg) || (metric === 'hist' && hist && hist.arch === undefined);
+      // v2.37: SNOTEL and the NWS/RAWS gauges arrive after the personal archive, so waiting only on
+      // hist.arch handed the assistant a screen of personal stations and nothing else to compare.
+      const waiting = metric === 'hist' && hist && (
+        hist.arch === undefined ||
+        (!hist.snotel && !hist.snotelErr) ||
+        (!hist.official && !hist.officialErr && !hist.officialSkip));
+      const busy = /Loading…/.test(msg) || waiting;
       if (!busy || Date.now() - t0 > ms) return resolve(!busy);
       setTimeout(tick, 400);
     };

@@ -120,8 +120,14 @@ async function pace() {
   if (w > 0) await sleep(w);
 }
 
-// Ambient refuses a request whose user-agent names a robot (HTTP 403, Nov 21 2026)
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+// What this is, said plainly. In November 2026 Ambient answered a user-agent that
+// named a robot with 403, so this claimed to be Chrome instead. On December 9 2026
+// that inverted: the Chrome string is refused and the archive stopped. Measured from
+// a runner on December 16, everything else identical -- none, `node`, `curl/8.5.0`
+// and this string are all served; the Chrome string and one carrying a URL are not.
+// So the feed does not refuse automation, it refuses a disguise. Do not put a URL in
+// here, and do not dress this up as a browser again.
+const UA = '4CornersPrecipMap/1.0 (rainfall archive; contact via site)';
 
 async function getJSON(url, tries = 6) {
   for (let k = 1; ; k++) {

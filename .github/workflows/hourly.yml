@@ -1,18 +1,16 @@
 # Hourly rain archive for the 4 Corners Precip Map.
-# Ambient keeps 5-minute readings for only about 8 days, so this saves each day's
-# hourly rain for every station into history/hourly/ before it ages out.
-# Runs twice a day after the daily archive, saving whichever of the last 8 days are
-# not in the archive yet, so a failed run is made up by the next one and the
-# afternoon run stops at once when the night's run succeeded. Run by hand with 8 in
-# "days" to save everything still available.
+# A single request returns at most 8 days of 5-minute readings, so this saves each
+# day's hourly rain for every station into history/hourly/ while it is still in reach.
+# Runs every 5 days, an hour after the daily archive: the cron fires daily and the
+# first step stops the job unless the archive is 5 days behind, which keeps the
+# interval honest across month ends. A run saves the last 7 days, covering the
+# interval with two days to spare. Run by hand with 8 in "days" to save everything
+# still available.
 name: Ambient hourly
 
 on:
   schedule:
-    - cron: '13 9 * * *'    # 3:13 AM MDT / 2:13 AM MST, after the daily archive
-    - cron: '13 15 * * *'   # 9:13 AM MDT / 8:13 AM MST: only if a cron was dropped
-    - cron: '13 21 * * *'   # 3:13 PM MDT / 2:13 PM MST: makes up a failed night
-    - cron: '13 3 * * *'    # 9:13 PM MDT / 8:13 PM MST: only if a cron was dropped
+    - cron: '13 10 * * *'   # 4:13 AM MDT / 3:13 AM MST, checked daily, runs on the 5th day
   workflow_dispatch:
     inputs:
       days:
@@ -42,13 +40,45 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      # Every 5 days, not every 5th of the month. A cron day-of-month step (*/5)
+      # fires on the 1st, 6th, 11th, 16th, 21st and 26th, which leaves a 6-day gap
+      # at the end of a long month and 3 in February. So the schedule is daily and
+      # this decides whether 5 days have actually passed since the archive's last
+      # day. A day that is not due reads one file and asks Ambient for nothing.
+      # Running by hand always goes ahead.
+      - id: due
+        name: Is a run due?
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Run by hand; going ahead."; echo "go=yes" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          LAST=$(node -e '
+            const fs = require("fs");
+            try {
+              const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              process.stdout.write(String((j.days && j.days.length) ? j.days[j.days.length - 1] : ""));
+            } catch { process.stdout.write(""); }
+          ' "history/hourly/index.json" 2>/dev/null)
+          YEST=$(TZ=America/Denver date -d yesterday +%F)
+          if [ -z "$LAST" ]; then
+            echo "No archive yet; going ahead."; echo "go=yes" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          GAP=$(( ( $(date -u -d "$YEST" +%s) - $(date -u -d "$LAST" +%s) ) / 86400 ))
+          echo "Archive ends $LAST, yesterday is $YEST: $GAP days."
+          if [ "$GAP" -ge 5 ]; then
+            echo "Due; going ahead."; echo "go=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "Not due for $(( 5 - GAP )) more days; stopping here."; echo "go=no" >> "$GITHUB_OUTPUT"
+          fi
       - name: Save hourly rain
+        if: steps.due.outputs.go == 'yes'
         run: node .github/scripts/hourly.mjs
         env:
-          DAYS: ${{ github.event.inputs.days || '' }}
+          DAYS: ${{ github.event.inputs.days || '7' }}
       - name: Save to the repo
+        if: steps.due.outputs.go == 'yes'
         env:
-          DAYS: ${{ github.event.inputs.days || '' }}
+          DAYS: ${{ github.event.inputs.days || '7' }}
         run: |
           git config user.name "4CPM history"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

@@ -17,6 +17,10 @@ on:
         description: 'Days back to rebuild, ending yesterday (365 for the one-time backfill)'
         required: true
         default: '3'
+      auto:
+        description: 'Leave blank. The outside clock sets this to yes so its run still keeps the 5-day interval.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -45,11 +49,15 @@ jobs:
       # at the end of a long month and 3 in February. So the schedule is daily and
       # this decides whether 5 days have actually passed since the archive's last
       # day. A day that is not due reads one file and asks Ambient for nothing.
-      # Running by hand always goes ahead.
+      # Running by hand always goes ahead. The outside clock (the Cloudflare Worker
+      # that asks for this job on time, because GitHub's own cron has been hours
+      # late since December 2026) sends auto=yes, which keeps it to the interval
+      # like any scheduled run: GitHub's cron still fires too, and whichever gets
+      # here second finds the archive current and stops.
       - id: due
         name: Is a run due?
         run: |
-          if [ "${{ github.event_name }}" != "schedule" ]; then
+          if [ "${{ github.event_name }}" != "schedule" ] && [ "${{ github.event.inputs.auto }}" != "yes" ]; then
             echo "Run by hand; going ahead."; echo "go=yes" >> "$GITHUB_OUTPUT"; exit 0
           fi
           LAST=$(node -e '
